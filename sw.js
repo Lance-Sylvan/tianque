@@ -1,7 +1,7 @@
 'use strict';
 const root=self.registration.scope;
 // All project sites on a single github.io host share Cache Storage.
-const namePrefix='tianque-offline:'+encodeURIComponent(root)+':',current=namePrefix+'65de252c818bd6bf';
+const namePrefix='tianque-offline:'+encodeURIComponent(root)+':',current=namePrefix+'b50a0a8b0944f717';
 const known=['./','app.webmanifest','crest-180.png','crest-192.png','crest-512.png'].map(p=>new URL(p,root).href);
 self.addEventListener('install',e=>e.waitUntil((async()=>{
   // Never cache an authentication page or a response redirected to an identity provider.

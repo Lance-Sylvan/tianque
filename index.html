@@ -777,6 +777,15 @@ footer{gap:3.25vw}
 </style>
 <style>/* Use the visible browser viewport when the phone's address bar is open. */
 html,body{overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+#attack span{font-size:clamp(12px,1.6vw,16px);line-height:1.25;font-weight:700}
+#respawn small,#match.spectating :is(#walkpad,#attack){display:none}
+#match.spectating #respawn{top:auto;bottom:5vh;background:#081a2de8}
+#match.spectating:not(.overview) #respawn small{display:block;font-size:clamp(10px,1.35vw,14px);color:#c5deee;margin-top:.25em}
+#match.spectating #recall,#match.spectating .skill-slot:has(.learn[hidden]){display:none}
+#match.spectating :is(#skills,#learnClock){right:2vw}
+#match.spectating #skills{gap:1.6vw}
+#match.spectating #skills [data-cast]{pointer-events:none;opacity:.72;font-size:clamp(10px,1.5vw,18px)}
+#match.spectating #skills [data-cast] span{font-size:clamp(9px,1.3vw,13px)}
 @media(pointer:coarse){
   body{-webkit-touch-callout:none}
   #lobby,#modal,#gallery,#match,#loading{height:100dvh}
@@ -844,7 +853,7 @@ html,body{overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjus
     </section>
     <div id="walkpad"><i></i></div>
     <div id="skills"></div>
-    <button id="attack" aria-label="追击" title="按住向战场推进，自动追击附近敌人"><i data-icon="blade"></i><span>追击</span></button>
+    <button id="attack" aria-label="普攻" title="点按一次，攻击射程内的目标"><i data-icon="blade"></i><span>普攻</span></button>
     <div id="learnClock" hidden></div>
     <div id="prompt"></div>
   </aside>
@@ -1407,6 +1416,7 @@ class Battle {
     this.laneTowers=[{},{}];this.autoLearnIn=15;this.camps=[];
     this.id=0;this.time=0;this.wave=0;this.waveIn=4;this.queue=[];this.fx=[];this.projectiles=[];
     this.winner=null;this.order=null;this.move={x:0,z:0};this.chase=false;
+    this.touchControls=false;this.tapUntil=0;
     for(let t=0;t<2;t++){
       const dir=side(t);
       this.cores[t]=this.make(t,'core',-dir*this.arena.core,0,solo?1950:3600,1.45,{range:7.4,delay:solo?1.1:.85,damage:solo?136:220,building:true});
@@ -1756,7 +1766,10 @@ class Battle {
     victim.pendingAttack=null;victim.attackAge=victim.attackDuration=0;
     this.cancelDraw(victim);
     victim.retreat=false;victim.target=null;victim.dest=null;victim.hunting=victim.raid=null;
-    if(victim===this.player){this.order=null;this.tip('你已阵亡','red')}
+    if(victim===this.player){
+      if(this.touchControls){this.cancelTouchAttack();this.move={x:0,z:0}}
+      this.order=null;this.tip('你已阵亡','red');
+    }
     // Last hitter, or last recent attacker on a tower/minion finish. Solo executions
     // belong to the team but never award a random hero a personal kill.
     const credits=new Set();let killer=source,last=-Infinity;
@@ -1840,7 +1853,7 @@ class Battle {
     if(!this.canShop(u)||this.size!==5||!u.jungler||u.jungleKnife||u.gold<JUNGLE_COST)return false;
     u.gold-=JUNGLE_COST;u.jungleKnife=true;
     if(u===this.player){
-      this.tip(this.manualOrders?'已购打野刀 · 右键野怪锁定追击':'已购打野刀 · 按住追击前往野区','blue');
+      this.tip(this.touchControls?'已购打野刀':'已购打野刀 · 右键野怪锁定追击','blue');
       this.emit('buy');
     }
     return true;
@@ -1897,6 +1910,7 @@ class Battle {
     const u=this.player;
     if(!active(u)||locked(u))return;
     if(u.recall){u.recall=0;return}
+    if(this.touchControls)this.cancelTouchAttack();
     this.cancelDraw(u);this.order=null;u.recall=3;this.emit('recall',{u});
   }
   hasMinorBuff(u){
@@ -2300,7 +2314,45 @@ class Battle {
       }
     }
   }
+  // The touch button starts one attack on press. A single buffered tap
+  // survives release, but cannot queue multiple attacks or wait indefinitely.
+  requestBasicAttack(){
+    const u=this.player;
+    if(!this.touchControls||this.winner!=null||!active(u))return false;
+    u.recall=0;
+    this.tapUntil=this.time+.3;
+    this.touchControl(u,0);
+    return true;
+  }
+  cancelTouchAttack(){
+    if(!this.touchControls)return;
+    const u=this.player;
+    this.chase=false;this.tapUntil=0;this.order=u.target=u.hunting=null;
+    // Explicit interruptions (pause, recall, death) can cancel an unreleased
+    // basic. Leave projectile flight and skill animations alone.
+    if(u.pendingAttack){
+      u.pendingAttack=null;u.attackAge=u.attackDuration=0;
+    }else if(u.shot?.target&&!u.shot.released)this.cancelDraw(u);
+    else return;
+    u.cool=u.swing=0;
+  }
+  touchControl(u,dt){
+    // Only the stick steers on touch. Even a stale desktop chase flag or
+    // an old pointer order must not advance the hero or repeat a basic.
+    this.chase=false;this.order=null;
+    if(dt&&(this.move.x||this.move.z))this.walk(u,this.move,dt);
+    if(this.tapUntil<=this.time){
+      u.target=u.hunting=null;return;
+    }
+    const target=this.aim(u,u.range,true);
+    u.target=target;u.hunting=target?.type==='monster'?target:null;
+    if(!target){this.tapUntil=0;return}
+    if(u.cool>0)return;
+    this.attack(u,target);
+    if(u.cool>0)this.tapUntil=0;
+  }
   control(u,dt){
+    if(this.touchControls)return this.touchControl(u,dt);
     if(this.manualOrders&&!this.chase)return this.manualOrders.control(this,u,dt);
     let target=this.order?.target;
     if(target?.type==='monster'&&!this.canHunt(u,target)){
@@ -2503,6 +2555,7 @@ class Battle {
   }
   tick(dt){
     if(this.winner!=null)return;
+    if(this.touchControls)this.chase=false;
     if(this.player.skillPoints&&this.autoLearnIn>0){
       this.autoLearnIn-=dt;
       if(this.autoLearnIn<1e-8){
@@ -2526,6 +2579,7 @@ class Battle {
         if(!active(u)){
           u.respawn-=dt;
           if(u.respawn<=0){
+            if(this.touchControls&&u===this.player){this.cancelTouchAttack();this.move={x:0,z:0}}
             Object.assign(u,this.homeSpot(u));u.hp=u.max;u.shield=220;u.guard=3;
             u.respawn=0;u.dest=null;u.face={x:side(u.t),z:0};u.healer=null;this.emit('level',{u});
           }
@@ -2601,8 +2655,8 @@ if(typeof module!=='undefined')module.exports={Battle,HEROES,ARENA,VALLEY_SCALE,
 </script>
 <script>
 'use strict';
-// Desktop issues explicit orders. Touch and held pursuit still use the
-// common assisted controller, with the same cooldowns and damage timings.
+// Desktop issues explicit orders. The space bar uses assisted pursuit.
+// Touch attacks and joystick movement are handled separately by Battle.
 const MouseOrders=(()=>{
   const distance=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z);
   const reach=(u,t)=>u.range+(t.building?t.r*.8:0);
@@ -9621,7 +9675,7 @@ class Field{
     this.scene.background=new T.Color(0x12354e);
   }
   reset(b){
-    this.overview=false;this.pointer=null;this.attackMoveReady=false;
+    this.overview=false;this.pointer=null;this.attackMoveReady=false;this.cameraPan=null;
     this.hiddenUnits=new Set();this.labels=[];this.concealed=false;
     this.monsters=b.dragons.concat(b.camps);
     if(!this.landscapes.has(b.size)){
@@ -9670,6 +9724,41 @@ class Field{
     return [this.w/2+(C*x+S*z)*this.px,this.h/2+((C*z-S*x)*H+(this.focusY-y)*V)*this.px];
   }
   ground(x,y){const d=groundDirection((x-this.w/2)/this.px,(y-this.h/2)/this.px-this.focusY*V);return{x:this.cx+d.x,z:this.cz+d.z}}
+  panCamera(dx,dy){
+    if(this.overview)return;
+    // A second drag can interrupt the return at its current screen position.
+    if(!this.cameraPan||this.cameraPan.returnAge!==null){
+      this.cameraPan={x:this.cx,z:this.cz,live:active(this.hero),returnAge:null};
+    }
+    // Convert finger travel to a translation of the map at the current zoom.
+    const p=this.cameraPan,d=groundDirection(dx/this.px,dy/this.px);
+    p.x=clamp(p.x-d.x,-this.arena.end,this.arena.end);
+    p.z=clamp(p.z-d.z,-this.mapWidth,this.mapWidth);
+  }
+  releaseCamera(){
+    // A spectator keeps the last view until respawning. Live drags return
+    // from the last rendered frame, even if the final move wasn't painted.
+    const p=this.cameraPan;
+    if(p?.live&&p.returnAge===null){p.x=this.cx;p.z=this.cz;p.returnAge=0}
+  }
+  followCamera(follow,dt){
+    const p=this.cameraPan;
+    const x=follow.x+(1-this.close)*clamp((this.arena.core-5-follow.x)*.4,-.5,1.35);
+    const z=follow.z-.65*(1-this.close);
+    if(p&&p.live===active(this.hero)){
+      if(p.returnAge===null){this.cx=p.x;this.cz=p.z;return}
+      // The hero can keep moving with the other thumb. Aim at the current
+      // follow position on every frame, including after dashes and recall.
+      p.returnAge+=dt;
+      const t=1-Math.max(0,1-p.returnAge/.2)**3;
+      this.cx=mix(p.x,x,t);this.cz=mix(p.z,z,t);
+      if(t===1)this.cameraPan=null;
+      return;
+    }
+    const ease=p||dist(follow,{x:this.cx,z:this.cz})>8?1:1-Math.exp(-dt*(8.5+6*this.close));
+    this.cameraPan=null;
+    this.cx=mix(this.cx,x,ease);this.cz=mix(this.cz,z,ease);
+  }
   // A vertical capsule covers the whole visible silhouette, including the
   // feet. Nameplate picking makes crowded fights easier to read with a mouse.
   pickEnemy(b,x,y,hidden=null){
@@ -9775,9 +9864,7 @@ class Field{
     this.airTarget=hero.pick===5&&b.canCast(hero,2)?b.airTarget(hero):null;
     if(hidden.has(this.airTarget))this.airTarget=null;
     this.last={x:follow.x,z:follow.z};
-    const ease=dist(follow,{x:this.cx,z:this.cz})>8?1:1-Math.exp(-dt*(8.5+6*this.close));
-    this.cx=mix(this.cx,follow.x+(1-this.close)*clamp((this.arena.core-5-follow.x)*.4,-.5,1.35),ease);
-    this.cz=mix(this.cz,follow.z-.65*(1-this.close),ease);
+    this.followCamera(follow,dt);
     this.focusY=.42+this.close*(1.48+.81*leapHeight(hero));
     // Lift the viewing centre just enough to clear a skybound target's
     // nameplate, easing back when the combo ends. Ground picking uses focusY.
@@ -9887,24 +9974,19 @@ class Field{
     }
     c.globalAlpha=1;
     this.labels=[];this.plates=[];
-    const [mx,my]=this.project(hero,leapHeight(hero)),half=clamp(this.px*.55,11,43);
-    this.playerBody={left:mx-half,right:mx+half,top:my-height(hero)*V*this.px,bottom:my};
-    // Place hero nameplates first and reserve their space before laying out soldier health bars.
     if(this.overview){this.overviewLabels(b);return}
+    // Keep a stable paint order when bars overlap. Draw the player's
+    // plate on top without moving any other plate out of the way.
+    for(const u of b.heroes)if(active(u)&&u!==hero)this.bar(u,b);
     if(active(hero))this.bar(hero,b);
-    for(const u of b.heroes)if(active(u)&&u!==hero&&u.airborne>0)this.bar(u,b);
-    for(const u of b.heroes)if(active(u)&&u!==hero&&!(u.airborne>0))this.bar(u,b);
-    for(const u of this.monsters)if(active(u))this.bar(u,b);
-    for(const u of b.units)if(active(u)&&u.building)this.bar(u,b);
     for(const u of this.monsters)if(!active(u)){
       const [x,y]=this.project(campHome(u),.18);
-      if(x<40||x>this.w-40||y<14||y>this.h)continue;
-      const blocks=this.labels.concat(this.obstacles,this.playerBody);
-      const spot=u.dragon?this.labelPoint(x,y,46,46,14,5,blocks,90):{x,y};
-      if(!spot||!u.dragon&&blocks.some(r=>x+45>r.left&&x-45<r.right&&y+4>r.top&&y-14<r.bottom))continue;
-      this.label(campName(u)+' · '+Math.ceil(u.respawn)+' 秒',spot.x,spot.y,12,u.dragon?healthColor(u):'#ffe6af');
+      if(x<-46||x>this.w+46||y<0||y>this.h+14)continue;
+      this.label(campName(u)+' · '+Math.ceil(u.respawn)+' 秒',x,y,12,u.dragon?healthColor(u):'#ffe6af');
     }
     for(const u of b.units)if(active(u)&&!u.building&&u.type!=='hero'&&u.type!=='monster')this.bar(u,b);
+    for(const u of b.units)if(active(u)&&u.building)this.bar(u,b);
+    for(const u of this.monsters)if(active(u))this.bar(u,b);
     for(const plate of this.plates)this.drawHeroPlate(plate);
     this.numbers=[];
     for(let j=this.effects.length-1;j>=0;j--)if(this.effects[j].kind==='number')this.effect(this.effects[j]);
@@ -9934,6 +10016,12 @@ class Field{
     }
     c.restore();
   }
+  // Anchor the bottom centre to the same world point on every frame.
+  // The canvas clips offscreen pixels. Badges and HUD bounds never shift it.
+  barAnchor(u){
+    const [x,y]=this.project(u,height(u)+leapHeight(u));
+    return [x,y-(this.overview?1:5)];
+  }
   overviewLabels(b){
     const c=this.ctx,r=Math.round(clamp(this.px*1.56,5,13)),a=r<9?2:3,small=this.px<5;
     const meter=(x,y,u,col)=>{
@@ -9941,11 +10029,11 @@ class Field{
       c.fillStyle=col;c.fillRect(x-r+1,y-a,(2*r-2)*u.hp/u.max,a);
     };
     for(const u of b.structures)if(active(u)&&u.hp<u.max){
-      const [x,y]=this.project(u,height(u));
+      const [x,y]=this.barAnchor(u);
       meter(x,y,u,healthColor(u));
     }
     for(const u of this.monsters){
-      const [x,y]=active(u)?this.project(u,height(u)):this.project(campHome(u),.14);
+      const [x,y]=active(u)?this.barAnchor(u):this.project(campHome(u),.14);
       if(active(u)){
         const hue=campStones[u.species].gem;
         meter(x,y,u,hue);
@@ -9958,7 +10046,7 @@ class Field{
     }
     for(const u of b.heroes){
       if(!active(u)||this.hiddenUnits.has(u))continue;
-      const [x,y]=this.project(u,3.6+leapHeight(u));
+      const [x,y]=this.barAnchor(u);
       meter(x,y,u,healthColor(u));
       if(u===b.player)this.label(this.concealed?'你 · 隐蔽':'你',x,y-8,small?10:13,this.concealed?'#92ffdd':'#ffe596');
     }
@@ -9990,50 +10078,14 @@ class Field{
   }
   heroPlate(u,b){
     const me=u===b.player,small=this.w<800||this.h<520,compact=this.crowded&&!me;
-    const [px,py]=this.project(u,height(u)+leapHeight(u));
-    if(px<0||px>this.w||py+height(u)*V*this.px<0||py>this.h+3)return;
+    const [x,base]=this.barAnchor(u);
     const w=Math.round(clamp(this.px,24,46)*(me?2.1:compact?1.35:1.92)),a=me?7:5;
     const radius=me?10:small?8:9.3,size=me?(small?11:14):(small?10:12),color=healthColor(u);
     const left=w*.5+radius*2+2,right=w*.5+(u.chill>0?15:3)+(u.wounded>0?31:0),top=size+(me?(this.concealed?26:20):8),bottom=Math.ceil(radius+a/2+2);
-    const ax=Math.round(px),ay=Math.round(py)-Math.round(bottom*.81);
-    const x0=clamp(ax,left+2,this.w-right-2),y0=clamp(ay,top+2,this.h-bottom-2);
-    const blocks=this.obstacles.concat(this.labels);
-    if(!me&&active(b.player))blocks.push(this.playerBody);
-    if(this.effects.some(f=>f.target===u&&f.sword?.visible)){
-      const inset=clamp(this.px*1.08,15,62);
-      blocks.push({left:ax-inset,right:ax+inset*1.94,top:0,bottom:this.h});
-    }
-    const {x,y}=this.labelPoint(x0,y0,left,right,top,bottom,blocks)||{x:x0,y:y0},l=x-w/2;
-    this.labels.push({left:l-radius*2-2,right:x+right,top:y-top,bottom:y+bottom,hero:true,unit:u});
+    const y=base-a,l=x-w/2;
+    if(x+right<0||x-left>this.w||y+bottom<0||y-top>this.h)return;
+    this.labels.push({left:x-left,right:x+right,top:y-top,bottom:y+bottom,hero:true,unit:u});
     this.plates.push({x,y,l,w,a,radius,size,color,u,me});
-    if(Math.abs(x-ax)>w*.31||Math.abs(y-ay)>9){
-      this.stroke([[x,y+a+2],[ax,ay+bottom+1]],'#08122280',2.5);
-      this.stroke([[x,y+a+2],[ax,ay+bottom+1]],color+'bf',1.2);
-    }
-  }
-  labelPoint(x0,y0,left,right,top,bottom,blocks,cost=Infinity){
-    const span=left+right;
-    let best=null;
-    // Search vertical gaps at increasing lateral offsets. Keep the badge and
-    // the full level digits attached even when ten health bars converge.
-    for(const shift of [0,-.35,.35,-.69,.69,-1.02,1.02,-1.49,1.49,-2,2]){
-      const x=Math.round(x0+span*shift);
-      if(x-left<0||x+right>this.w||Math.abs(x-x0)*1.2>cost)continue;
-      for(const dir of [-1,1]){
-        let y=y0;
-        for(let i=0;i<=blocks.length;i++){
-          const overlap=blocks.find(r=>x-left<r.right&&x+right>r.left&&y-top<r.bottom&&y+bottom>r.top);
-          if(!overlap)break;
-          y=dir<0?overlap.top-bottom-2:overlap.bottom+top+2;
-        }
-        if(y-top<0||y+bottom>this.h)continue;
-        const score=Math.abs(y-y0)*(dir<0?1:1.45)+Math.abs(x-x0)*1.2;
-        if(score<cost){best={x,y};cost=score}
-        if(cost===0)break;
-      }
-      if(cost===0)break;
-    }
-    return best;
   }
   drawHeroPlate({x,y,l,w,a,radius,size,color,u,me}){
     const c=this.ctx,edge=me?'#ffdd80':u.t?'#ff8e80':'#75e8ff';
@@ -10082,40 +10134,12 @@ class Field{
     if(this.hiddenUnits.has(u))return;
     if(u.type==='hero'){this.heroPlate(u,b);return}
     const c=this.ctx,beast=u.type==='monster',bld=u.building||beast;
-    if(this.crowded&&!bld&&!u.siege&&u.hp===u.max)return;
-    const [px,headY]=this.project(u,height(u)+leapHeight(u));
-    const py=u.dragon&&this.project(u)[1]>0?Math.max(28,headY):headY;
-    if(px<-50||px>this.w+50||py<2||py>this.h+20)return;
+    const [x,base]=this.barAnchor(u);
     const w=Math.round(clamp(this.px,23,46)*(u.dragon?3.44:bld?2.24:.68));
     const a=u.dragon?8:bld?5:3,size=(this.w<800||this.h<520?10:12)+(u.dragon?1:0),top=bld?size+8:2;
-    const named=this.crowded&&bld;
-    if(named&&(px<0||px>this.w||py<top))return;
-    const margin=named?Math.max(w/2+3,size*3.6):0;
-    let x=Math.round(named?clamp(px,margin,this.w-margin):px),y=Math.round(py)-7;
-    if(named){
-      const blocks=this.labels.concat(this.obstacles);
-      if(active(b.player))blocks.push(this.playerBody);
-      // Do not push a bar down over its own face to make room for the HUD.
-      const crownSpace=u.dragon?this.px*.62:3;
-      blocks.push({left:px-this.px*.64,right:px+this.px*.64,top:py+crownSpace,bottom:py+height(u)*V*this.px});
-      const spot=this.labelPoint(x,Math.max(top,y),margin,margin,top,a+4,blocks,u.dragon?Infinity:beast?98:43);
-      if(!spot)return;
-      if(beast&&(Math.abs(spot.x-x)>w*.31||Math.abs(spot.y-y)>9)){
-        this.stroke([[spot.x,spot.y+a+1],[px,py]],'#28212ca6',2.5);
-        this.stroke([[spot.x,spot.y+a+1],[px,py]],campStones[u.species].gem,1);
-      }
-      x=spot.x;y=spot.y;
-    }
-    const l=x-w*.5;
-    if(!named)for(let i=0;i<=this.labels.length;i++){
-      const overlap=this.labels.find(r=>l+w+2>r.left&&l-2<r.right&&y+a+4>r.top&&y-top<r.bottom);
-      if(!overlap)break;
-      if(!bld)return;
-      y=overlap.top-a-5;
-      if(y<top||py-y>57)return;
-    }
-    if(active(b.player)&&l+w+2>this.playerBody.left&&l-2<this.playerBody.right&&y+a+4>this.playerBody.top&&y-top<this.playerBody.bottom)return;
-    this.labels.push({left:named?x-margin:l-2,right:named?x+margin:l+w+2,top:y-top,bottom:y+a+3,hero:bld,unit:u});
+    const y=base-a,l=x-w*.5,margin=bld?Math.max(w/2+3,size*3.6):w/2+2;
+    if(x+margin<0||x-margin>this.w||base+3<0||y-top>this.h)return;
+    this.labels.push({left:x-margin,right:x+margin,top:y-top,bottom:base+3,hero:bld,unit:u});
     if(beast)this.label(campName(u)+(u.returning?' · 归位':'  '+Math.ceil(u.hp)),x,y-5,size,campStones[u.species].gem);
     else if(bld){
       const caption=u.type==='core'?'核心':this.crowded?['外塔','二塔','高地塔'][u.tier]:'防御塔';
@@ -10872,8 +10896,37 @@ function chooseMode(n){
 all('[data-size]').forEach(el=>el.onclick=()=>{chooseMode(+el.dataset.size);noise('click')});
 const clockStr=sec=>[Math.floor(sec/60),Math.floor(sec%60)].map(x=>('0'+x).slice(-2)).join(':');
 let choice=0,state='lobby',match=null,view=null,enabled=true,audioCtx=null,noticeUntil=0,lastFrame=0,lag=0;
-let keyset=new Set(),joy=null,stick=null,drag=null,pursuitId=null,pursue=false,shopKey='',prevHit=0;
+let keyset=new Set(),joy=null,stick=null,drag=null,attackPointer=null,pan=null,shopKey='',prevHit=0;
 const coarse=()=>matchMedia('(pointer: coarse), (max-width:680px)').matches;
+// Store tutorial IDs only, scoped to this game even on a shared Pages host.
+// Private browsing and embedded WebViews may deny storage. Keep the page's
+// in-memory set in that case so replaying a match still stays quiet.
+const touchHints=(()=>{
+  const key='tianque:touch-hints:'+location.pathname.replace(/\/index\.html$/,'/');
+  const seen=new Set();
+  let loaded=false,current='',until=0;
+  function take(id){
+    if(!loaded){
+      loaded=true;
+      try{for(const value of JSON.parse(localStorage.getItem(key)||'[]'))seen.add(value)}catch{}
+    }
+    if(seen.has(id))return false;
+    seen.add(id);
+    try{localStorage.setItem(key,JSON.stringify([...seen]))}catch{}
+    return true;
+  }
+  function visible(id){
+    if(id!==current){
+      current=id;
+      until=id&&take(id)?match.time+3:0;
+    }
+    return !!id&&match.time<until;
+  }
+  return {take,visible};
+})();
+function teach(id,text){
+  if(!match.touchControls||touchHints.take(id))match.tip(text);
+}
 if(!document.documentElement.requestFullscreen)$('#full').hidden=true;
 function noise(type){
   if(!enabled||!window.AudioContext)return;
@@ -10916,17 +10969,17 @@ function openHelp(){
   const mobile=isMatch?!match.manualOrders:matchMedia('(pointer: coarse)').matches;
   menu(isMatch?'对局暂停':'玩法说明',
     '<p>你是<b>蓝方</b>，头顶标有「你」。'+(mode===5?'依次拆掉同一路的外塔、二塔和高地塔，再摧毁核心。':'先破防御塔，再摧毁核心。')+'</p>'+ 
-    '<dl><dt>移动</dt><dd>'+(mobile?'拖动左下摇杆，或点地移动。':'右键点地移动，右键点敌人追击并持续普攻。点地换位或按 S 停手。左键也能下令，方向键可微调。')+'</dd>'+
-    (mode===5?'<dt>分路</dt><dd>重卫上路，法师中路，射手和辅助下路，剑客或刀客打野。点小地图切换全图，点地赶路。'+(mobile?'':'右键小地图可直接出发。')+'</dd><dt>野区</dt><dd>双方各有 6 处营地。所有英雄都能点选野怪追击，也能用技能打野。</dd><dt>打野</dt><dd>打野开局用 100 金购买专属打野刀，对野怪伤害提高 75%，击杀野怪回复 15% 最大生命。按住'+(mobile?'追击按钮':'空格')+'自动清野。</dd>':'')+
+    '<dl><dt>移动</dt><dd>'+(mobile?'拖动左下摇杆移动。轻点地面或敌人不会移动、追击或普攻。':'右键点地移动，右键点敌人追击并持续普攻。点地换位或按 S 停手。左键也能下令，方向键可微调。')+'</dd>'+
+    (mode===5?'<dt>分路</dt><dd>重卫上路，法师中路，射手和辅助下路，剑客或刀客打野。点小地图切换全图。'+(mobile?'再点一次小地图返回。':'点地赶路，右键小地图可直接出发。')+'</dd><dt>野区</dt><dd>双方各有 6 处营地。'+(mobile?'用摇杆靠近野怪，点按「普攻」攻击。':'所有英雄都能点选野怪追击。')+'也能用技能打野。</dd><dt>打野</dt><dd>打野开局用 100 金购买专属打野刀，对野怪伤害提高 75%，击杀野怪回复 15% 最大生命。'+(mobile?'':'按住空格自动清野。')+'</dd>':'')+
     (mode===5?'<dt>视野</dt><dd>野区草丛可以藏身。头顶显示「隐蔽」时，敌方看不见你。普攻或释放攻击技能会短暂暴露，同一片草丛中的敌方英雄也能看见你。敌人离开我方视野后会解除锁定。</dd>':'')+
     (mode===5?'<dt>争龙</dt><dd>下河道 50 秒出小龙，上河道 100 秒出大龙。击败任意一条龙，全队获得金币和经验。小龙让全队移速提高 10%、普攻速度提高 15%，持续 45 秒。大龙让全队对敌军的伤害提高 15%，持续 40 秒。两种增益可同时生效，比分旁显示剩余时间。</dd>':'')+
     '<dt>加点</dt><dd>点「＋」学习技能，15 秒未分配会自动加点。每级 1 点，最高 15 级。R 在 4、8、12 级可升级。'+(mobile?'可边走边加点。':'也可用 Shift 加 Q、E、R。')+'</dd>'+
     '<dt>克制</dt><dd>饮血剑让近战和射手普攻吸血。重伤刃降低治疗与吸血，持续 3 秒。荆棘反甲按实际受到的英雄普攻伤害反击。</dd>'+
-    '<dt>战斗</dt><dd>'+(mobile?'靠近自动普攻，按住追击按钮追敌。点技能':'普通移动不会开火。按 A 再点地，沿途攻击射程内的敌人。按住空格追击。按 Q、E、R')+'自动瞄准，拖动技能图标可手动瞄准，松手释放。</dd>'+
+    '<dt>战斗</dt><dd>'+(mobile?'点一次「普攻」攻击射程内的目标一次，按住不会连击或追人。移动时也可以点按普攻。点技能':'普通移动不会开火。按 A 再点地，沿途攻击射程内的敌人。按住空格追击。按 Q、E、R')+'自动瞄准，拖动技能图标可手动瞄准，松手释放。</dd>'+
     '<dt>装备</dt><dd>'+(mobile?'点装备查看商店，上下滑动浏览。':'按 P 查看商店，点选装备或用数字 1 至 9 购买前九件。')+'存活时只能在己方泉水购买。阵亡后也可购买和升级，复活时商店会保持打开。最多携带三件，每件三级，金色标记为推荐。</dd>'+
     '<dt>回城</dt><dd>'+(mobile?'点回城按钮':'按 B')+'引导 3 秒，移动或受击会中断。返回己方泉水可回血并免伤。</dd>'+
-    '<dt>视角</dt><dd>'+(mobile?'点右上角放大镜切换镜头。点上方比分查看战绩。':'滚轮或 Z 调节镜头，Tab 查看双方战绩。')+'</dd>'+
-    '<dt>凌霄</dt><dd>Q 剑气命中回血，E 开启旋转剑阵。R 锁定敌方英雄，目标损失的生命越多，落剑伤害越高。点选敌人可指定目标，按住 R 技能图标并拖动也能选人。</dd>'+
+    '<dt>视角</dt><dd>'+(mobile?'按住战场拖动查看别处，松手后镜头跟回英雄。阵亡时松手会停在观战位置，复活后自动返回。点右上角放大镜切换镜头，点比分查看战绩。':'滚轮或 Z 调节镜头，Tab 查看双方战绩。')+'</dd>'+
+    '<dt>凌霄</dt><dd>Q 剑气命中回血，E 开启旋转剑阵。R 锁定敌方英雄，目标损失的生命越多，落剑伤害越高。'+(mobile?'拖动 R 技能图标可指定目标。':'点选敌人可指定目标，按住 R 技能图标并拖动也能选人。')+'</dd>'+
     '<dt>斩风</dt><dd>朔风 Q 可挡飞弹。每次放出 Q 都会蓄风，空放也算。第三刀命中会击飞，随后重新蓄风。趁敌方英雄浮空时按 R 追斩。</dd>'+
     '<dt>霜箭</dt><dd>翎风普攻减速，命中四次可按 Q 连射。E 扇形九箭，R 远程冰箭眩晕英雄。</dd>'+
     '<dt>攻塔</dt><dd>等小兵进塔后用普攻拆塔。英雄技能无法伤塔，无兵线时建筑减伤。'+(mode===5?'受保护的内塔仍会开火。':'')+'在塔下攻击守方英雄会引来塔的攻击。红线表示你被锁定，'+(mode===5?'外塔':'防御塔')+'连续命中同一英雄时伤害逐次提高，最高 4 倍。</dd></dl>',
@@ -10949,10 +11002,11 @@ function resetInput(){
   cancelAnimationFrame(frameId);keyset.clear();resetTouchControls();
 }
 function resetTouchControls(){
-  secondaryTaps.clear();
-  joy=drag=stick=pursuitId=null;pursue=false;
+  trackedTaps.clear();
+  endPan();
+  joy=drag=stick=attackPointer=null;
   if(view){view.preview=view.pointer=null;view.attackMoveReady=false}
-  if(match){match.chase=false;match.move={x:0,z:0}}
+  if(match){match.chase=false;match.move={x:0,z:0};match.cancelTouchAttack()}
   $('#walkpad i').style.transform='';
 }
 function start(){
@@ -10963,10 +11017,11 @@ function start(){
   setTimeout(()=>{
     try{
       roster.reset();match=new Battle(choice,mode);
-      match.manualOrders=matchMedia('(pointer: coarse)').matches?null:MouseOrders;
+      match.touchControls=matchMedia('(pointer: coarse)').matches;
+      match.manualOrders=match.touchControls?null:MouseOrders;
       $('#score small').textContent=mode===5?'5V5 · 灵川':'1V1 · 云桥';
       $('#match').classList.toggle('valley',mode===5);
-      $('#match').classList.remove('overview');
+      $('#match').classList.remove('overview','spectating');
       $('#atlas').hidden=mode!==5;$('#atlas').setAttribute('aria-pressed','false');$('#atlas span').textContent='全图';
       $('#map').height=mode===5?286:200;
       $('#zoom').hidden=false;view=view||new Field($('#field'),$('#effects'));view.reset(match);view.resize();view.setZoom(1);
@@ -11007,6 +11062,7 @@ function start(){
       $('#avatar').style.cssText=portraitStyle(choice);$('#champion').textContent=h.name;
       $('#shop').hidden=true;shopKey='';$('#pause').hidden=false;$('#match').hidden=false;
       $('#toast').textContent='';
+      touchHints.visible('');
       noticeUntil=0;
       view.draw(match,.016);hud();$('#loading').hidden=true;$('#lobby').hidden=true;
       lag=0;resume();
@@ -11017,8 +11073,9 @@ function start(){
 }
 function lockedSkill(i){
   const h=match.player,need=match.skillLevelNeeded(h,i);
-  if(h.level<need)match.tip(HEROES[h.pick].skills[i][0]+'需 '+need+' 级才能学习');
-  else match.tip(h.skillPoints?'点技能上方的「＋」学习':'升级后可获得技能点');
+  if(h.level<need)teach('level-'+i+'-'+need,HEROES[h.pick].skills[i][0]+'需 '+need+' 级才能学习');
+  else if(h.skillPoints)teach('learn','点技能上方的「＋」学习');
+  else teach('skill-point','升级后可获得技能点');
 }
 function allocate(i){
   if(state!=='running')return;
@@ -11030,11 +11087,11 @@ function castInput(i,direction){
   const h=match.player;
   if(!h.skillRanks[i]){lockedSkill(i);return}
   if(match.cast(h,i,direction)||!active(h)||h.cd[i]>0||locked(h))return;
-  if(match.blockedByTower(h,i,direction)){match.tip('技能无法伤塔，请用普攻拆塔');return}
+  if(match.blockedByTower(h,i,direction)){teach('basic-tower','技能无法伤塔，请用普攻拆塔');return}
   if(h.pick===0&&i===2&&!match.verdictTarget(h))match.tip('裁决范围内没有敌方英雄');
   if(h.pick===5&&i===2){
     if(h.root>0)match.tip('定身中，暂时无法追斩');
-    else if(!match.airTarget(h))match.tip(h.windStacks===2?'先用斩风击飞敌方英雄':'追斩需要附近有浮空的敌方英雄');
+    else if(!match.airTarget(h))teach('airborne',h.windStacks===2?'先用斩风击飞敌方英雄':'追斩需要附近有浮空的敌方英雄');
   }
   if(h.pick===3&&i===0&&h.focus<4)match.tip('普攻再命中 '+(4-h.focus)+' 次即可连射');
 }
@@ -11043,6 +11100,7 @@ function cancelMovementKeys(){
   for(const key of ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'])keyset.delete(key);
 }
 function command(p,target=null){
+  if(!match.manualOrders||match.touchControls)return;
   $('#shop').hidden=true;
   if(target&&match.size===5&&!match.visibleTo(match.player.t,target))target=null;
   const attackMove=view.attackMoveReady&&!target;
@@ -11050,17 +11108,13 @@ function command(p,target=null){
   if(target?.type==='monster'&&target.returning){match.tip('野怪正在归位');return}
   if(target?.type==='hero'&&match.atHome(target)){match.tip('敌方英雄正受泉水保护');return}
   if(target&&match.protected(target)){match.tip(mode===1?'先摧毁敌方防御塔':target.type==='tower'?'先摧毁这条路上更靠外的塔':'先拆完任意一路的三座防御塔');return}
-  if(match.manualOrders){
-    cancelMovementKeys();
-    MouseOrders.issue(match,p,target,attackMove);
-  }else{
-    match.player.recall=0;match.order=target?{target}:match.walkable(p);
-  }
+  cancelMovementKeys();
+  MouseOrders.issue(match,p,target,attackMove);
   view.event({type:'order',p:target||match.order,strike:!!target,attackMove});
   if(view.overview)overview(false);
 }
 function order(e){
-  if(state!=='running'||!active(match.player)||(e.button!==0&&e.button!==2))return;
+  if(state!=='running'||e.pointerType!=='mouse'||!active(match.player)||(e.button!==0&&e.button!==2))return;
   if(e.button===2)e.preventDefault();
   command(view.ground(e.clientX,e.clientY),view.pickEnemy(match,e.clientX,e.clientY));
 }
@@ -11104,7 +11158,7 @@ function purchase(i){
   if(state!=='running')return;
   const h=match.player;
   if(!match.canShop(h)){
-    if($('#shop').hidden)match.tip('请回己方泉水购买');
+    if($('#shop').hidden)teach('shop-home','请回己方泉水购买');
     shop();return;
   }
   if(i===null)match.buyKnife(h);
@@ -11119,7 +11173,7 @@ $('#gear-cards').onclick=e=>{
 $('#knifeShop').onclick=$('#knifeQuick').onclick=()=>purchase(null);
 // Both the regular controls and the respawn panel use the same shop.
 $('#respawn').hidden=true;
-$('#respawn').innerHTML='<span></span><button id="respawnShop" type="button"><i>'+svg('coin')+'</i>购买装备</button>';
+$('#respawn').innerHTML='<div><span></span><small hidden>滑动观战 · 复活后自动返回</small></div><button id="respawnShop" type="button"><i>'+svg('coin')+'</i>购买装备</button>';
 function respawnStatus(h){
   const waiting=!active(h)&&h.respawn>0,seconds=Math.ceil(h.respawn);
   const panel=$('#respawn'),hide=!waiting||!$('#shop').hidden;
@@ -11131,25 +11185,32 @@ function respawnStatus(h){
 }
 function toggleShop(){
   if(state!=='running')return;
+  endPan();
   roster.close();
   $('#shop').hidden=!$('#shop').hidden;
   respawnStatus(match.player);shop();noise('click');
 }
 $('#shop-close').onclick=$('#shopToggle').onclick=$('#respawnShop').onclick=toggleShop;
-function overview(open){
-  if(state!=='running'||match.size!==5)return;
+function setOverview(open){
+  endPan();
+  if(view.cameraPan?.live)view.cameraPan=null;
   view.overview=open;view.setZoom(view.zoom);
   if(!open){view.cx=match.player.x;view.cz=match.player.z}
-  $('#shop').hidden=true;
   $('#match').classList.toggle('overview',open);
   $('#atlas span').textContent=open?'返回':'全图';
   $('#atlas').setAttribute('aria-pressed',String(open));
+}
+function overview(open){
+  if(state!=='running'||match.size!==5)return;
+  if(open&&match.touchControls)resetTouchControls();
+  setOverview(open);
+  $('#shop').hidden=true;
   view.draw(match,0);hud();
 }
 $('#map').onclick=$('#atlas').onclick=()=>overview(!view.overview);
 $('#map').oncontextmenu=e=>e.preventDefault();
 $('#map').onpointerdown=e=>{
-  if(state!=='running'||e.button!==2||match.size!==5||!active(match.player))return;
+  if(state!=='running'||e.pointerType!=='mouse'||e.button!==2||match.size!==5||!active(match.player))return;
   e.preventDefault();
   const canvas=e.currentTarget,r=canvas.getBoundingClientRect();
   command(valleyMapGround(match,(e.clientX-r.left)*canvas.width/r.width,(e.clientY-r.top)*canvas.height/r.height));
@@ -11263,28 +11324,56 @@ function hud(){
   if(!clock.hidden)clock.textContent='技能点 × '+h.skillPoints+'　'+Math.ceil(match.autoLearnIn)+' 秒后自动加点';
   if(match.time>noticeUntil)$('#toast').textContent='';
   respawnStatus(h);
-  let msg='';
+  let msg='',lesson='',status='';
   const enemy=match.structures.find(a=>a.t!==h.t&&active(a)&&a.target===h&&(a.type==='tower'||!match.protected(a)));
   const mobile=!match.manualOrders;
   if(view.attackMoveReady)msg='攻击移动　·　点击地面下令　·　Esc 取消';
   else if(h.recall>0)msg='正在回城　'+h.recall.toFixed(1)+' 秒';
-  else if(view.overview)msg=mobile?'点地前往 · 点小地图返回':'点地前往　·　按 M 返回英雄';
+  else if(view.overview){
+    lesson='overview';msg=mobile?'全图观战 · 点小地图返回':'点地前往　·　按 M 返回英雄';
+  }
   else if(active(h)&&enemy&&!view.concealed){
     const warning=enemy.type==='tower'&&enemy.tier===0?'下一击伤害 ×'+match.towerMultiplier(enemy,h).toFixed(2):'已被锁定';
-    msg=warning+'　·　快离开红圈！';
+    status=warning;lesson='leave-tower';msg=warning+'　·　快离开红圈！';
   }
-  else if(active(h)&&h.jungler&&!h.jungleKnife&&match.canShop(h))msg=mobile?'点击野怪即可攻击　·　购买打野刀可加快清野':'购买打野刀　·　右键点地移动，点野怪攻击';
-  else if(active(h)&&camp&&!h.monsters&&!match.chase)msg=mobile?'按住追击前往野区':'右键点地移动　·　点野怪攻击　·　S 停手';
-  else if(active(h)&&match.time<7&&mode===5&&!h.jungler)msg='推荐'+laneName(h.route)+(mobile?' · 按住追击出发':'　·　右键点地移动，点敌人攻击');
+  else if(active(h)&&h.jungler&&!h.jungleKnife&&match.canShop(h)){
+    lesson='knife';msg=mobile?'先买打野刀 · 用摇杆前往野区':'购买打野刀　·　右键点地移动，点野怪攻击';
+  }
+  else if(active(h)&&camp&&!h.monsters&&!match.chase){
+    lesson='jungle';msg=mobile?'用摇杆靠近野怪 · 点按普攻':'右键点地移动　·　点野怪攻击　·　S 停手';
+  }
+  else if(active(h)&&match.time<7&&mode===5&&!h.jungler){
+    lesson='move';msg='推荐'+laneName(h.route)+(mobile?' · 摇杆移动，点按普攻':'　·　右键点地移动，点敌人攻击');
+  }
   else if(!mobile&&active(h)&&match.time<7)msg='右键移动或攻击　·　A 攻击移动　·　S 停手';
-  else if(h.skillPoints&&!h.skillRanks.some(Boolean)&&match.time<8)msg='点击「＋」学习第一个技能';
-  else if(active(h)&&match.atHome(h)&&!match.chase)msg=match.time<7?'从泉水出发　·　按住追击前进':'泉水保护中　·　持续恢复生命';
-  else if(h.pick===5&&match.canCast(h,2))msg=mobile?'敌人浮空，点击追斩！':'敌人浮空，按 R 追斩！';
-  else if(active(h)&&h.hp<h.max*.28)msg=mobile?'生命值低，点击回城':'生命值低，按 B 回城';
+  else if(h.skillPoints&&!h.skillRanks.some(Boolean)&&match.time<8){
+    lesson='learn';msg='点击「＋」学习第一个技能';
+  }
+  else if(active(h)&&match.atHome(h)&&!match.chase){
+    lesson=match.time<7?'move':'fountain';msg=match.time<7?'拖动左侧摇杆离开泉水':'泉水保护中　·　持续恢复生命';
+  }
+  else if(h.pick===5&&match.canCast(h,2)){
+    lesson='follow-up';msg=mobile?'敌人浮空，点击追斩！':'敌人浮空，按 R 追斩！';
+  }
+  else if(active(h)&&h.hp<h.max*.28){
+    lesson='recall';msg=mobile?'生命值低，点击回城':'生命值低，按 B 回城';
+  }
   else if(h.skillPoints)msg='';
-  else if(mobile&&match.time<7&&!h.cd.some(Boolean))msg='左侧摇杆移动 · 自动普攻 · 点右下角施放技能';
-  else if(active(h)&&h.gold>=price(h)&&!h.items.some(Boolean))msg=match.canShop(h)?(mobile?'点击金币购买装备':'金币充足，按 P 购买装备'):'金币充足，可回泉水购买装备';
-  $('#prompt').textContent=!active(h)||$('#toast').textContent?'':msg;map();shop();
+  else if(mobile&&match.time<7&&!h.cd.some(Boolean)){
+    lesson='move';msg='摇杆移动 · 点按普攻 · 拖屏看视野';
+  }
+  else if(active(h)&&h.gold>=price(h)&&!h.items.some(Boolean)){
+    lesson='shop';msg=match.canShop(h)?(mobile?'点击金币购买装备':'金币充足，按 P 购买装备'):'金币充足，可回泉水购买装备';
+  }
+  // Never consume a tip behind the shop or a notice. A live warning or
+  // countdown stays readable even after the tutorial explaining it ends.
+  if(!active(h)||$('#toast').textContent||!$('#shop').hidden)msg='';
+  const watching=mobile&&!$('#respawn').hidden&&!view.overview;
+  const showLesson=touchHints.visible(watching?'spectate':mobile&&msg?lesson:'');
+  $('#respawn small').hidden=!(watching&&showLesson);
+  if(mobile&&msg&&lesson&&!showLesson)msg=status;
+  if($('#prompt').textContent!==msg)$('#prompt').textContent=msg;
+  map();shop();
 }
 let nextHUD=0;
 function frame(now){
@@ -11292,9 +11381,17 @@ function frame(now){
   const dt=clamp((now-lastFrame)/1000,0,.15);lastFrame=now;lag+=dt;
   const down=k=>Number(keyset.has(k));
   const mv=joy||groundDirection(down('ArrowRight')-down('ArrowLeft'),down('ArrowDown')-down('ArrowUp'));
-  match.move=norm(mv.x,mv.z);match.chase=pursue||keyset.has('Space');
+  match.move=norm(mv.x,mv.z);
+  match.chase=!match.touchControls&&(attackPointer!==null||keyset.has('Space'));
   while(lag>=1/60){match.tick(1/60);lag-=1/60}
   if(!active(match.player))view.attackMoveReady=false;
+  const spectating=match.touchControls&&!active(match.player);
+  if(spectating!==$('#match').classList.contains('spectating')){
+    resetTouchControls();
+    $('#match').classList.toggle('spectating',spectating);
+    if(!spectating&&active(match.player)&&view.overview)setOverview(false);
+    nextHUD=0;
+  }
   for(const e of match.fx){
     if(e.type==='notice'){
       $('#toast').className=e.tone;$('#toast').textContent=e.text;noticeUntil=match.time+2.7;
@@ -11322,70 +11419,102 @@ $('#zoom').onclick=()=>{if(state==='running')view.setZoom(view.zoom<1.21?1.48:vi
 $('#field').addEventListener('wheel',e=>{
   e.preventDefault();if(state==='running')view.setZoom(view.zoom*Math.exp(-clamp(e.deltaY,-200,200)*.0018));
 },{passive:false});
-// A second finger does not reliably generate a click while the first holds
-// the joystick. Track taps separately from aimed casts and held pursuit.
-const secondaryTaps=new Map();
+// Browsers can suppress a click from a second thumb or a quick tap after
+// panning the spectator camera. Handle those taps directly on pointerup.
+const trackedTaps=new Map();
 const tapControl=node=>node?.closest('#hud button:not(#attack):not([data-cast]),#score,#map,nav button,#buttons button');
-let lastSecondaryTap=null;
+let lastHandledTap=null;
 addEventListener('pointerdown',e=>{
   if(e.pointerType!=='touch')return;
-  if(e.isPrimary){lastSecondaryTap=null;return}
+  if(e.isPrimary){
+    lastHandledTap=null;
+    if(!e.target.closest('#respawnShop,#shopToggle'))return;
+  }
   if(state!=='running'&&state!=='paused')return;
   const button=tapControl(e.target),list=e.target.closest('#gear-cards');
   if(!list&&(!button||button.disabled))return;
   (list||button).setPointerCapture(e.pointerId);
-  secondaryTaps.set(e.pointerId,{button,list,top:list?.scrollTop,x:e.clientX,y:e.clientY});
+  trackedTaps.set(e.pointerId,{button,list,top:list?.scrollTop,x:e.clientX,y:e.clientY});
 },true);
 addEventListener('pointermove',e=>{
-  const tap=secondaryTaps.get(e.pointerId);
+  const tap=trackedTaps.get(e.pointerId);
   if(!tap)return;
   if(Math.hypot(e.clientX-tap.x,e.clientY-tap.y)>12)tap.moved=true;
   // With a thumb on the joystick native scrolling may be unavailable.
   if(tap.list&&tap.moved)tap.list.scrollTop=tap.top+tap.y-e.clientY;
 },true);
-addEventListener('pointercancel',e=>secondaryTaps.delete(e.pointerId),true);
+addEventListener('pointercancel',e=>trackedTaps.delete(e.pointerId),true);
 addEventListener('pointerup',e=>{
-  const tap=secondaryTaps.get(e.pointerId);
+  const tap=trackedTaps.get(e.pointerId);
   if(!tap)return;
-  secondaryTaps.delete(e.pointerId);
+  trackedTaps.delete(e.pointerId);
   const {button,x,y}=tap;
   if(tap.moved||!button||button.disabled||Math.hypot(e.clientX-x,e.clientY-y)>12)return;
   if(tapControl(document.elementFromPoint(e.clientX,e.clientY))!==button)return;
-  lastSecondaryTap={x:e.clientX,y:e.clientY,time:e.timeStamp};
+  lastHandledTap={x:e.clientX,y:e.clientY,time:e.timeStamp};
   button.click();
 },true);
 // Drop a compatibility click if this browser also dispatches one after touch.
 // A new primary contact, mouse click or keyboard activation stays independent.
 addEventListener('click',e=>{
-  const tap=lastSecondaryTap;
+  const tap=lastHandledTap;
   if(!tap||!e.isTrusted||!e.detail||e.pointerType==='mouse')return;
   if(e.timeStamp-tap.time<500&&Math.hypot(e.clientX-tap.x,e.clientY-tap.y)<16){
-    lastSecondaryTap=null;e.preventDefault();e.stopImmediatePropagation();
+    lastHandledTap=null;e.preventDefault();e.stopImmediatePropagation();
   }
 },true);
 // On hybrid devices use the last active input, independently of viewport size.
+function switchInput(touch){
+  if(match.touchControls===touch)return;
+  resetTouchControls();
+  if(touch){cancelMovementKeys();MouseOrders.stop(match)}
+  match.touchControls=touch;match.manualOrders=touch?null:MouseOrders;
+}
 $('#match').addEventListener('pointerdown',e=>{
   if(state!=='running')return;
-  if(e.pointerType==='mouse')match.manualOrders=MouseOrders;
-  if(e.pointerType==='touch'){
-    match.manualOrders=null;view.attackMoveReady=false;view.pointer=null;
-  }
+  switchInput(e.pointerType!=='mouse');
 },true);
-$('#field').onpointermove=e=>{
+const fieldCanvas=$('#field');
+function endPan(){
+  if(!pan)return;
+  pan=null;
+  view.releaseCamera();
+}
+fieldCanvas.onpointerdown=e=>{
+  if(state!=='running')return;
+  if(e.pointerType==='mouse')return order(e);
+  if(e.pointerType!=='touch'&&active(match.player))return;
+  if(pan||view.overview||!$('#shop').hidden)return;
+  fieldCanvas.setPointerCapture(e.pointerId);
+  pan={id:e.pointerId,x:e.clientX,y:e.clientY,moved:false};
+};
+fieldCanvas.onpointermove=e=>{
   if(state==='running'&&e.pointerType==='mouse')view.pointer={x:e.clientX,y:e.clientY};
+  if(pan?.id!==e.pointerId||state!=='running')return;
+  const dx=e.clientX-pan.x,dy=e.clientY-pan.y;
+  if(!pan.moved&&Math.hypot(dx,dy)<5)return;
+  pan.moved=true;
+  view.panCamera(dx,dy);
+  pan.x=e.clientX;pan.y=e.clientY;
 };
-$('#field').onpointerleave=()=>{if(view)view.pointer=null};
-$('#field').onpointerdown=order;$('#field').oncontextmenu=e=>e.preventDefault();
-const pursueButton=$('#attack');
-pursueButton.onpointerdown=e=>{
-  if(pursuitId!==null||state!=='running')return;
-  pursuitId=e.pointerId;pursueButton.setPointerCapture(pursuitId);pursue=true;
+fieldCanvas.onpointerup=fieldCanvas.onpointercancel=fieldCanvas.onlostpointercapture=e=>{
+  if(e.pointerId===pan?.id)endPan();
 };
-pursueButton.onpointerup=pursueButton.onpointercancel=pursueButton.onlostpointercapture=e=>{
-  if(e.pointerId===pursuitId){pursue=false;pursuitId=null}
+fieldCanvas.onpointerleave=()=>{if(view)view.pointer=null};
+fieldCanvas.oncontextmenu=e=>e.preventDefault();
+const attackButton=$('#attack');
+attackButton.onpointerdown=e=>{
+  if(attackPointer!==null||state!=='running'||!active(match.player))return;
+  attackPointer=e.pointerId;attackButton.setPointerCapture(attackPointer);
+  if(match.touchControls)match.requestBasicAttack();
+};
+attackButton.onpointerup=attackButton.onpointercancel=attackButton.onlostpointercapture=e=>{
+  if(e.pointerId!==attackPointer)return;
+  attackPointer=null;match.chase=false;
+  if(e.type!=='pointerup')match.cancelTouchAttack();
 };
 const pad=$('#walkpad');
-pad.onpointerdown=e=>{if(stick!==null||state!=='running')return;stick=e.pointerId;pad.setPointerCapture(stick);pad.onpointermove(e)};
+pad.onpointerdown=e=>{if(stick!==null||state!=='running'||!active(match.player))return;stick=e.pointerId;pad.setPointerCapture(stick);pad.onpointermove(e)};
 pad.onpointermove=e=>{
   if(stick!==e.pointerId)return;
   const rect=pad.getBoundingClientRect(),r=rect.width/2,x=e.clientX-rect.left-r,y=e.clientY-rect.top-r;
@@ -11407,7 +11536,7 @@ addEventListener('keydown',e=>{
   if(e.repeat)return;
   if(e.code==='KeyA'||e.code==='KeyS'){
     if(!active(match.player))return;
-    match.manualOrders=MouseOrders;
+    switchInput(false);
     if(e.code==='KeyA'){
       $('#shop').hidden=true;view.attackMoveReady=!view.attackMoveReady;
     }else{
